@@ -11,89 +11,63 @@
  * 没给 apiKey 时自动补一个默认的 API key 登录，/login 里弹 secret 输入框，
  * 存成 {"type":"api_key","key":...}，正是我们要的。
  *
- * 上游能力（思考档位、上下文窗口）取自 Qoder 官方目录，中转站的 /v1/models
- * 不公布这些信息，所以写死在下面的表里。
+ * 模型列表走 refreshModels 动态拉取：中转站的 /v1/models 决定有哪几个模型，
+ * 能力（上下文窗口、输出上限、思考档位）由 models.ts 里的表按 upstream_key 补。
  */
 import type { ExtensionAPI, ProviderModelConfig } from "@earendil-works/pi-coding-agent";
+import { SEED_MODELS, modelsFromCatalog, type GatewayModel } from "./models.ts";
 
 const PROVIDER_ID = "sicau-pmt";
 const BASE_URL = "https://api.hhy.homes/v1";
 
-/**
- * 每个模型官方的思考档位，取自 Qoder 目录的 thinking_config：
- *   Qwen3.8-Flash     low / medium / xhigh，默认 medium，可关闭
- *   GLM-5.3-Flash     high / max，默认 max，不能关闭
- *   DeepSeek-Flash    low / high / max，默认 high，可关闭
- * 关不掉的模型 off 留 null，pi 就不显示关闭选项。
- *
- * supportsDeveloperRole 必须关掉：pi 在 reasoning 模型上会把系统提示词的
- * 角色换成 developer，而上游只认 system，整条请求会被拒。
- */
-const MODELS: ProviderModelConfig[] = [
-  {
-    id: "Qwen-3.8-Flash",
-    name: "Qwen 3.8 Flash",
-    reasoning: true,
-    thinkingLevelMap: {
-      off: "disabled",
-      minimal: null,
-      low: "low",
-      medium: "medium",
-      high: null,
-      xhigh: "xhigh",
-      max: null,
-    },
-    input: ["text"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 180000,
-    maxTokens: 8192,
-    compat: { supportsDeveloperRole: false },
-  },
-  {
-    id: "GLM-5.3-Flash",
-    name: "GLM 5.3 Flash",
-    reasoning: true,
-    thinkingLevelMap: {
-      off: null,
-      minimal: null,
-      low: null,
-      medium: null,
-      high: "high",
-      xhigh: null,
-      max: "max",
-    },
-    input: ["text"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 1000000,
-    maxTokens: 8192,
-    compat: { supportsDeveloperRole: false },
-  },
-  {
-    id: "DeepSeek-Flash",
-    name: "DeepSeek Flash",
-    reasoning: true,
-    thinkingLevelMap: {
-      off: "disabled",
-      minimal: null,
-      low: "low",
-      medium: null,
-      high: "high",
-      xhigh: null,
-      max: "max",
-    },
-    input: ["text"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 1000000,
-    maxTokens: 8192,
-    compat: { supportsDeveloperRole: false },
-  },
-];
+/** 目录缓存时间。同一个会话里 pi 会多次触发刷新，没必要每次都打网关。 */
+const CATALOG_TTL_MS = 5 * 60 * 1000;
+/** 网关的 /v1/models 只是个静态列表，不需要等太久。 */
+const CATALOG_TIMEOUT_MS = 8 * 1000;
+
+let cached: ProviderModelConfig[] = SEED_MODELS;
+let cachedAt = 0;
+
+/** 从网关拉一次目录。失败返回 null，由调用方回落到缓存或内置表。 */
+async function fetchCatalog(apiKey: string, signal: AbortSignal): Promise<ProviderModelConfig[] | null> {
+  const timeout = AbortSignal.timeout(CATALOG_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${BASE_URL}/models`, {
+      headers: apiKey ? { authorization: `Bearer ${apiKey}` } : {},
+      signal: AbortSignal.any([signal, timeout]),
+    });
+    if (!response.ok) return null;
+    const payload = (await response.json()) as { data?: GatewayModel[] };
+    const entries = Array.isArray(payload?.data) ? payload.data : [];
+    const models = modelsFromCatalog(entries);
+    return models.length > 0 ? models : null;
+  } catch {
+    return null;
+  }
+}
 
 export default function sicauPmt(pi: ExtensionAPI) {
   pi.registerProvider(PROVIDER_ID, {
     name: "SICAU-PMT",
     baseUrl: BASE_URL,
     api: "openai-completions",
-    models: MODELS,
+    models: SEED_MODELS,
+    /**
+     * pi 在启动时先用 allowNetwork=false 调一次，从缓存恢复；随后在交互模式下用
+     * allowNetwork=true 再调一次，这时才真的访问网关。返回值会替换掉上面注册的
+     * 模型列表，所以任何路径都必须返回非空列表。
+     */
+    async refreshModels(context) {
+      if (!context.allowNetwork) return cached;
+      if (!context.force && Date.now() - cachedAt < CATALOG_TTL_MS) return cached;
+
+      const key = context.credential?.type === "api_key" ? (context.credential.key ?? "") : "";
+      const models = await fetchCatalog(key, context.signal);
+      if (!models) return cached;
+
+      cached = models;
+      cachedAt = Date.now();
+      return models;
+    },
   });
 }
