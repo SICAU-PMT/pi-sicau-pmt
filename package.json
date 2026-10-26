@@ -1,7 +1,7 @@
 {
   "name": "pi-provider-sicau-pmt",
-  "version": "0.2.0",
-  "description": "Pi provider for a self-hosted oh-pmt-api gateway (OpenAI-compatible), with dynamic model discovery, thinking-effort support and a /login API-key prompt",
+  "version": "0.3.0",
+  "description": "Pi provider for a self-hosted oh-pmt-api gateway (OpenAI-compatible): dynamic per-key model discovery, thinking-effort support for every published model, and a /login API-key prompt",
   "type": "module",
   "license": "MIT",
   "publishConfig": {

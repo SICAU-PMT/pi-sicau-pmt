@@ -12,7 +12,8 @@
  * 存成 {"type":"api_key","key":...}，正是我们要的。
  *
  * 模型列表走 refreshModels 动态拉取：中转站的 /v1/models 决定有哪几个模型，
- * 能力（上下文窗口、输出上限、思考档位）由 models.ts 里的表按 upstream_key 补。
+ * 能力（上下文窗口、输出上限、思考档位）由 models.ts 里的表补。同一个模型在不同
+ * 账号/密钥下可能显示不同的名字，能力表按归一化后的名字与 upstream_key 双向查找。
  */
 import type { ExtensionAPI, ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 import { SEED_MODELS, modelsFromCatalog, type GatewayModel } from "./models.ts";
@@ -25,8 +26,15 @@ const CATALOG_TTL_MS = 5 * 60 * 1000;
 /** 网关的 /v1/models 只是个静态列表，不需要等太久。 */
 const CATALOG_TIMEOUT_MS = 8 * 1000;
 
-let cached: ProviderModelConfig[] = SEED_MODELS;
-let cachedAt = 0;
+/**
+ * 按密钥分开缓存。不同密钥的白名单不同，看到的目录也不一样；共用一份缓存会让
+ * 换密钥后看到上一把密钥的模型列表。
+ */
+const cache = new Map<string, { models: ProviderModelConfig[]; at: number }>();
+
+function cachedFor(key: string): ProviderModelConfig[] | undefined {
+  return cache.get(key)?.models;
+}
 
 /** 从网关拉一次目录。失败返回 null，由调用方回落到缓存或内置表。 */
 async function fetchCatalog(apiKey: string, signal: AbortSignal): Promise<ProviderModelConfig[] | null> {
@@ -58,15 +66,19 @@ export default function sicauPmt(pi: ExtensionAPI) {
      * 模型列表，所以任何路径都必须返回非空列表。
      */
     async refreshModels(context) {
-      if (!context.allowNetwork) return cached;
-      if (!context.force && Date.now() - cachedAt < CATALOG_TTL_MS) return cached;
-
       const key = context.credential?.type === "api_key" ? (context.credential.key ?? "") : "";
-      const models = await fetchCatalog(key, context.signal);
-      if (!models) return cached;
+      const current = cachedFor(key);
 
-      cached = models;
-      cachedAt = Date.now();
+      if (!context.allowNetwork) return current ?? SEED_MODELS;
+      if (!context.force && current && Date.now() - (cache.get(key)?.at ?? 0) < CATALOG_TTL_MS) {
+        return current;
+      }
+
+      const models = await fetchCatalog(key, context.signal);
+      // 网关暂时不通时保留上一次的目录：退回内置表会让当前密钥独有的模型凭空消失
+      if (!models) return current ?? SEED_MODELS;
+
+      cache.set(key, { models, at: Date.now() });
       return models;
     },
   });

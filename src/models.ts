@@ -2,12 +2,17 @@
  * 模型能力表 + 目录合并规则。
  *
  * 中转站的 /v1/models 只给出 id、upstream_key 和 owned_by，没有上下文窗口、输出
- * 上限、思考档位这些能力数据。所以能力写在这张表里，按 upstream_key 索引——
- * upstream_key 在上游唯一，而展示用的 id 会撞车（GLM-5.3-Flash 和
- * MiniMax-M3.1-Flash 在 Qoder 与 WorkBuddy 各有一条，id 相同）。
+ * 上限、思考档位这些能力数据，所以能力写在这张表里。有哪几个模型、每个叫什么，
+ * 一律以网关返回的目录为准。
  *
- * 合并规则：/v1/models 决定有哪几个模型，这张表只补能力。表里没有的模型用保守
- * 默认值，仍然可用，网关将来新增模型也不会从列表里消失。
+ * 表要覆盖「网关可能发布的全部模型」，不能只写当前密钥看到的那几个：成员能用哪些
+ * 模型由白名单决定，不同账号/密钥拿到的目录并不相同，同一个显示名背后还可能是
+ * Qoder 或 WorkBuddy 两条路由。查不到的能力一律落 FALLBACK，它的保守值只影响
+ * 长度上限，思考能力按「能思考」给——漏一条记录的表现是模型不能思考，那是用户
+ * 直接能感觉到的故障。
+ *
+ * 同名模型有两家路由时，上下文窗口与输出上限取两家都能满足的下限（超上限是上游
+ * 直接报错），思考档位取并集（网关会按当前路由再归一化一次）。
  */
 import type { ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 
@@ -17,9 +22,8 @@ import type { ProviderModelConfig } from "@earendil-works/pi-coding-agent";
  */
 type LevelMap = NonNullable<Extract<ProviderModelConfig, { reasoning: boolean }>["thinkingLevelMap"]>;
 
-/** 一条模型的能力描述，合并时按 upstream_key 查。 */
+/** 一条模型的能力描述。 */
 interface Capability {
-  name: string;
   contextWindow: number;
   maxTokens: number;
   /** 是否按思考模型注册。false 时 pi 只给「关」，也不下发 reasoning_effort。 */
@@ -38,7 +42,7 @@ const OFF = "disabled";
  * 显式写非 null 才可选。所以没声明的档位一律写 null，避免选了 max 却静默退回默认档。
  * off 传 null 表示该模型关不掉思考，pi 就不显示关闭选项。
  */
-function levelMap(efforts: string[], off: string | null): LevelMap {
+function levelMap(efforts: string[], off: LevelMap["off"]): LevelMap {
   const supported = new Set(efforts);
   const map: LevelMap = { off };
   for (const level of ["minimal", "low", "medium", "high", "xhigh", "max"] as const) {
@@ -50,99 +54,241 @@ function levelMap(efforts: string[], off: string | null): LevelMap {
 /**
  * 该模型关不掉思考：off 写 null，pi 就不显示关闭选项，也不下发 reasoning_effort。
  *
- * 档位仍按厂商声明的写。网关这条链路眼下不会把 reasoning_effort 转给上游，选了也
- * 只是回到默认档；但 pi 需要至少一个可选档位（全是 null 会被 clampThinkingLevel
- * 退成 off，反而把思考模型当成关闭思考用）。等网关补上转发，这张表不用改。
+ * pi 要求至少有一个可选档位（全是 null 会被 clampThinkingLevel 退成 off，反而把
+ * 思考模型当成关闭思考用）。
  */
 function alwaysThinking(efforts: string[]): LevelMap {
   return levelMap(efforts, null);
 }
 
-/**
- * 能力表。上下文窗口与输出上限取自 Qoder 官方目录
- * （~/.pi/agent/qoder*-models-cache.json）和 WorkBuddy 产品配置
- * （~/.workbuddy/cache/acc-product-config-v3.json）。
- *
- * key 是网关实际路由到的上游 key，不是 owned_by。网关的 owned_by 是
- * `qoder-<region>` 硬编码，看不出真实厂商：请求进来时 resolve_model 先按上游 key
- * 精确匹配、再按去掉区域后缀的小写形式匹配，所以 id 为 GLM-5.3-Flash 的请求会命中
- * WorkBuddy 的 glm-5.3-flash，而不是 Qoder 的 gfmodel（后者已因缺订阅返回 403）。
- */
-const CAPABILITIES: Record<string, Capability> = {
-  // ---- 走 Qoder 适配器：网关会把 reasoning_effort 传下去，档位真实生效 ----
-  qfmodel: {
-    name: "Qwen 3.8 Flash",
-    // Qoder 目录里 max_input_tokens 是 180000，另有 200K/400K/1M 可选档，默认 200K
-    contextWindow: 180000,
-    maxTokens: 131072,
-    reasoning: true,
-    thinkingLevelMap: levelMap(["low", "medium", "xhigh"], OFF),
-    input: ["text"],
-  },
-  dfmodel: {
-    name: "DeepSeek Flash",
-    contextWindow: 1000000,
-    maxTokens: 131072,
-    reasoning: true,
-    thinkingLevelMap: levelMap(["low", "high", "max"], OFF),
-    input: ["text"],
-  },
+// ---------------- 各模型能力 ----------------
+// 数值来源：Qoder 官方目录缓存（~/.pi/agent/qoder*-models-cache.json，思考档位取自
+// thinking_config）与 WorkBuddy 产品配置（~/.workbuddy/cache/acc-product-config-v3.json，
+// 字段是 maxInputTokens / maxOutputTokens / reasoning.supportedEfforts）。
 
-  // ---- 走 WorkBuddy 适配器 ----
-  // 该适配器只转发温度、top_p 这类采样字段，reasoning_effort 不在白名单里，所以
-  // 这几个模型眼下的档位调不动（实测任何档位都没有变化）。档位仍按厂商声明的写，
-  // 界面上跟厂商本身一致；等网关补上转发就自然生效。
-  "glm-5.3-flash": {
-    name: "GLM 5.3 Flash",
-    contextWindow: 1000000,
-    maxTokens: 131072,
-    reasoning: true,
-    thinkingLevelMap: alwaysThinking(["low", "high", "max"]),
-    input: ["text", "image"],
-  },
-  "minimax-m3.1-flash": {
-    name: "MiniMax M3.1 Flash",
-    contextWindow: 1000000,
-    maxTokens: 128000,
-    reasoning: true,
-    thinkingLevelMap: alwaysThinking(["low", "medium", "high", "xhigh", "max"]),
-    input: ["text", "image"],
-  },
-  "deepseek-v4.1-flash": {
-    name: "DeepSeek V4.1 Flash",
-    contextWindow: 1000000,
-    maxTokens: 128000,
-    reasoning: true,
-    thinkingLevelMap: alwaysThinking(["low", "high", "max"]),
-    input: ["text", "image"],
-  },
-  "space-bunny": {
-    name: "Space Bunny",
-    contextWindow: 1000000,
-    maxTokens: 128000,
-    reasoning: true,
-    thinkingLevelMap: alwaysThinking(["low", "medium", "high", "xhigh", "max"]),
-    input: ["text", "image"],
-  },
-  "step-5-preview": {
-    name: "Step 5 Preview",
-    contextWindow: 1000000,
-    maxTokens: 64000,
-    reasoning: true,
-    thinkingLevelMap: alwaysThinking(["low", "medium", "high"]),
-    input: ["text", "image"],
-  },
+/**
+ * Qwen-3.8 系列只有 Qoder 路由：180000 输入、64000 输出，档位 low / medium / xhigh。
+ *
+ * off 写 null 是实测结论：网关传 reasoning_effort=none / disabled / off，上游照样吐
+ * reasoning_content，给出关闭选项只会让人以为关掉了。
+ * 只声明文本输入：Qoder 的 build_chat_body 把 content 数组拼成纯字符串，图片会被
+ * 静默丢掉，不如让 pi 直接替换成占位符。
+ */
+const QWEN_38: Capability = {
+  contextWindow: 180000,
+  maxTokens: 64000,
+  reasoning: true,
+  thinkingLevelMap: alwaysThinking(["low", "medium", "xhigh"]),
+  input: ["text"],
+};
+
+/** GLM-5.3-Flash：两家都是 1M 输入、131072 输出，档位并集 low / high / max。 */
+const GLM_53_FLASH: Capability = {
+  contextWindow: 1000000,
+  maxTokens: 131072,
+  reasoning: true,
+  thinkingLevelMap: alwaysThinking(["low", "high", "max"]),
+  input: ["text", "image"],
+};
+
+/** GLM-5.3：1M 输入，输出取两家下限 64000。 */
+const GLM_53: Capability = {
+  contextWindow: 1000000,
+  maxTokens: 64000,
+  reasoning: true,
+  thinkingLevelMap: alwaysThinking(["low", "high", "max"]),
+  input: ["text", "image"],
+};
+
+/** DeepSeek-V4.1-Flash：两家都是 1M / 128000，都能关思考。 */
+const DEEPSEEK_V41_FLASH: Capability = {
+  contextWindow: 1000000,
+  maxTokens: 128000,
+  reasoning: true,
+  thinkingLevelMap: levelMap(["low", "high", "max"], OFF),
+  input: ["text", "image"],
+};
+
+/** DeepSeek-V4-Pro：1M / 128000，档位并集 high / xhigh / max。 */
+const DEEPSEEK_V4_PRO: Capability = {
+  contextWindow: 1000000,
+  maxTokens: 128000,
+  reasoning: true,
+  thinkingLevelMap: levelMap(["high", "xhigh", "max"], OFF),
+  input: ["text", "image"],
+};
+
+/** Kimi-K3（WorkBuddy 的 kimi-k3-1）：1M 输入、32000 输出，能关思考。 */
+const KIMI_K3: Capability = {
+  contextWindow: 1000000,
+  maxTokens: 32000,
+  reasoning: true,
+  thinkingLevelMap: levelMap(["low", "high", "xhigh"], OFF),
+  input: ["text", "image"],
+};
+
+/** Kimi-K3.1-Pro：1M 输入，输出取两家下限 32000。 */
+const KIMI_K31_PRO: Capability = {
+  contextWindow: 1000000,
+  maxTokens: 32000,
+  reasoning: true,
+  thinkingLevelMap: alwaysThinking(["low", "high", "max"]),
+  input: ["text", "image"],
+};
+
+/** Kimi-K2.8-Preview：1M 输入，输出取两家下限 64000。 */
+const KIMI_K28_PREVIEW: Capability = {
+  contextWindow: 1000000,
+  maxTokens: 64000,
+  reasoning: true,
+  thinkingLevelMap: alwaysThinking(["low", "high", "max"]),
+  input: ["text", "image"],
+};
+
+/** MiniMax-M3.1-Flash：1M / 128000，五档都认。 */
+const MINIMAX_M31_FLASH: Capability = {
+  contextWindow: 1000000,
+  maxTokens: 128000,
+  reasoning: true,
+  thinkingLevelMap: alwaysThinking(["low", "medium", "high", "xhigh", "max"]),
+  input: ["text", "image"],
+};
+
+/** Xiaomi MiMo-V2.6-Pro：1M / 128000，产品配置只给了默认档 high。 */
+const MIMO_V26_PRO: Capability = {
+  contextWindow: 1000000,
+  maxTokens: 128000,
+  reasoning: true,
+  thinkingLevelMap: alwaysThinking(["low", "medium", "high"]),
+  input: ["text", "image"],
+};
+
+/** Hy3：192000 / 64000，档位 low / high。 */
+const HY3: Capability = {
+  contextWindow: 192000,
+  maxTokens: 64000,
+  reasoning: true,
+  thinkingLevelMap: alwaysThinking(["low", "high"]),
+  input: ["text", "image"],
+};
+
+/** Hy4 preview：960000 / 64000，产品配置只声明 high 一档。 */
+const HY4_PREVIEW: Capability = {
+  contextWindow: 960000,
+  maxTokens: 64000,
+  reasoning: true,
+  thinkingLevelMap: alwaysThinking(["high"]),
+  input: ["text", "image"],
+};
+
+/** Step-5-Preview：1M / 64000，档位 low / medium / high。 */
+const STEP_5_PREVIEW: Capability = {
+  contextWindow: 1000000,
+  maxTokens: 64000,
+  reasoning: true,
+  thinkingLevelMap: alwaysThinking(["low", "medium", "high"]),
+  input: ["text", "image"],
+};
+
+/** Space-Bunny：1M / 128000，五档都认。 */
+const SPACE_BUNNY: Capability = {
+  contextWindow: 1000000,
+  maxTokens: 128000,
+  reasoning: true,
+  thinkingLevelMap: alwaysThinking(["low", "medium", "high", "xhigh", "max"]),
+  input: ["text", "image"],
 };
 
 /**
- * 表里查不到时用的默认值。中转站不校验 max_tokens，设大了不会报错，但真按 1M
- * 输出截断会很难排查，所以给一个大多数模型都吃得下的值。
+ * Qoder 目录里没有对外显示名的内部 key（网关的 DISPLAY_NAMES 没收录时会直接拿 key
+ * 当 id 发布）。长度取自网关 qoder.MODEL_META，档位上游不声明，按通用三档给，
+ * 真要发错档 Qoder 侧会自己裁到支持的集合。
+ */
+const QODER_INTERNAL_180K: Capability = {
+  contextWindow: 180000,
+  maxTokens: 64000,
+  reasoning: true,
+  thinkingLevelMap: alwaysThinking(["low", "medium", "high"]),
+  input: ["text", "image"],
+};
+
+const QODER_INTERNAL_1M: Capability = {
+  contextWindow: 1000000,
+  maxTokens: 128000,
+  reasoning: true,
+  thinkingLevelMap: alwaysThinking(["low", "medium", "high"]),
+  input: ["text", "image"],
+};
+
+/** mmodel：Qoder 1M 输入、128000 输出。 */
+const QODER_INTERNAL_MMODEL: Capability = {
+  ...QODER_INTERNAL_1M,
+  contextWindow: 180000,
+};
+
+/**
+ * 能力表。key 是归一化后的名字（见 normalizeKey），同一个模型把显示名、上游 key、
+ * 改名前的旧名都列进来：网关给人的 id 是显示名，但换一家上游或改名后同一个模型会
+ * 换个写法，只按一种写法人认不全。
+ */
+const CAPABILITIES: Record<string, Capability> = {
+  "qwen-3.8-flash": QWEN_38,
+  "qwen3.8-flash": QWEN_38,
+  qfmodel: QWEN_38,
+  "qwen-3.8-max": QWEN_38,
+  "qwen3.8-max": QWEN_38,
+  qmodel_38max: QWEN_38,
+
+  "glm-5.3-flash": GLM_53_FLASH,
+  gfmodel: GLM_53_FLASH,
+  "glm-5.3": GLM_53,
+
+  "deepseek-v4.1-flash": DEEPSEEK_V41_FLASH,
+  dfmodel: DEEPSEEK_V41_FLASH,
+  // 改名前的写法，老密钥的目录里可能还是它
+  "deepseek-flash": DEEPSEEK_V41_FLASH,
+  "deepseek-v4-pro": DEEPSEEK_V4_PRO,
+
+  "kimi-k3": KIMI_K3,
+  "kimi-k3-1": KIMI_K3,
+  kmodel_latest: KIMI_K3,
+  "kimi-k3.1-pro": KIMI_K31_PRO,
+  "kimi-k3.1pro": KIMI_K31_PRO,
+  "kimi-k2.8-preview": KIMI_K28_PREVIEW,
+  kmodel: KIMI_K28_PREVIEW,
+
+  "minimax-m3.1-flash": MINIMAX_M31_FLASH,
+  "mimo-v2.6-pro": MIMO_V26_PRO,
+  "xiaomi-mimo-v2.6-pro": MIMO_V26_PRO,
+
+  hy3: HY3,
+  "hy4-preview": HY4_PREVIEW,
+  "step-5-preview": STEP_5_PREVIEW,
+  "space-bunny": SPACE_BUNNY,
+
+  smodel: QODER_INTERNAL_180K,
+  cmodel: QODER_INTERNAL_180K,
+  gmodel: QODER_INTERNAL_180K,
+  dmodel: QODER_INTERNAL_1M,
+  mmodel: QODER_INTERNAL_MMODEL,
+};
+
+/**
+ * 表里查不到时用的默认值。
+ *
+ * reasoning 给 true：网关现在这两家上游的模型全是思考模型，而 pi 在 reasoning 为
+ * false 时既不显示档位也不发 reasoning_effort，漏配一条记录的后果就是这个模型永远
+ * 不思考。反过来给 true 是安全的——Qoder 侧会把不认识的档位裁到模型支持的那一档，
+ * WorkBuddy 侧对不认识的档位静默忽略，「关」也不下发。
+ *
+ * 长度给保守值：中转站不校验 max_tokens，设大了不会报错，但真按 1M 输出截断会很难
+ * 排查。输入只声明文本：图片在 Qoder 链路上会被静默丢掉。
  */
 const FALLBACK: Capability = {
-  name: "",
   contextWindow: 200000,
   maxTokens: 32000,
-  reasoning: false,
+  reasoning: true,
+  thinkingLevelMap: alwaysThinking(["low", "medium", "high"]),
   input: ["text"],
 };
 
@@ -162,25 +308,44 @@ export interface GatewayModel {
 }
 
 /**
- * 查出这条目录项真实对应的能力。
+ * 归一化：小写并去掉空格、连字符、点、下划线、斜杠。
  *
- * 先按 upstream_key 查，查不到再按小写 id 查：网关的 resolve_model 是「先按上游 key
- * 精确匹配，再按去掉区域后缀的小写名字匹配」，所以 id 为 GLM-5.3-Flash 的请求实际
- * 落到 WorkBuddy 的 glm-5.3-flash，而不是列表里排在前面的 Qoder 那条 gfmodel
- * （它已经因为缺订阅返回 403）。按同样的顺序查表，才能跟路由结果对上。
+ * 于是 Qwen-3.8-Flash / Qwen3.8-Flash / Qwen3.8 Flash 落到同一个 key，Hy4 preview 与
+ * hy4-preview 也一样——网关的显示名与上游 key 本来就是两套写法。
+ */
+function normalizeKey(value: string): string {
+  return value.toLowerCase().replace(/[\s._/-]+/g, "");
+}
+
+const CAPABILITIES_BY_KEY = new Map(
+  Object.entries(CAPABILITIES).map(([key, cap]) => [normalizeKey(key), cap]),
+);
+
+/**
+ * 查出这条目录项对应的能力。
+ *
+ * 先按 id（显示名）查，命不中再退回 upstream_key：网关合并目录时显示名不变，但同一
+ * 个模型换一家上游就换了 key，而不同密钥看到的 id 写法也可能不同。都查不到时用保守
+ * 默认值，网关将来新增模型也不会从列表里消失。
  */
 function capabilityFor(entry: GatewayModel): Capability {
-  const byKey = CAPABILITIES[entry.upstream_key || ""];
-  if (byKey) return byKey;
-  return CAPABILITIES[entry.id.toLowerCase()] ?? FALLBACK;
+  const byId = CAPABILITIES_BY_KEY.get(normalizeKey(entry.id));
+  if (byId) return byId;
+  if (entry.upstream_key) {
+    const byKey = CAPABILITIES_BY_KEY.get(normalizeKey(entry.upstream_key));
+    if (byKey) return byKey;
+  }
+  return FALLBACK;
 }
 
 /** 把网关返回的一条目录项补成 pi 的模型定义。 */
 export function toProviderModel(entry: GatewayModel): ProviderModelConfig {
   const cap = capabilityFor(entry);
   return {
+    // 名字用网关的 id：pi 的模型选择器底部（"Model Name: …"）显示的就是 name，
+    // 用能力表里的别名会跟列表里选中的那行字对不上
     id: entry.id,
-    name: cap.name || entry.id,
+    name: entry.id,
     reasoning: cap.reasoning,
     ...(cap.thinkingLevelMap ? { thinkingLevelMap: cap.thinkingLevelMap } : {}),
     input: cap.input,
@@ -194,31 +359,33 @@ export function toProviderModel(entry: GatewayModel): ProviderModelConfig {
 /**
  * 把网关目录去重成 pi 模型列表。
  *
- * 同一展示 id 可能出现两次（GLM-5.3-Flash、MiniMax-M3.1-Flash 在 Qoder 与 WorkBuddy
- * 各有一条）。id 形式的请求总是走 resolve_model 的同一条匹配路径、落到同一个上游，
- * 所以按 id 保留第一条即可。
+ * 网关已经按显示名合并过了，同一个 id 正常只会出现一条；这里仍然按归一化后的名字
+ * 去重，避免网关某次改动把大小写不同的同一项漏出来，导致 pi 里出现两个同模型。
  */
 export function modelsFromCatalog(entries: GatewayModel[]): ProviderModelConfig[] {
   const seen = new Set<string>();
   const models: ProviderModelConfig[] = [];
   for (const entry of entries) {
-    if (!entry.id || seen.has(entry.id)) continue;
-    seen.add(entry.id);
+    if (!entry.id) continue;
+    const key = normalizeKey(entry.id);
+    if (seen.has(key)) continue;
+    seen.add(key);
     models.push(toProviderModel(entry));
   }
   return models;
 }
 
 /**
- * 内置目录，服务启动、离线、或网关暂时不可用时先用它，保证模型始终可选。
- * 与 2026-10-25 的 /v1/models 一致（重复 id 已按网关路由结果归并）。
+ * 内置目录。启动瞬间、离线、或网关暂时不可用时先用它，保证模型始终可选。
+ *
+ * 这里只放当前网关确实会发布的模型：写进网关根本没有的模型，选中就是上游 403。
+ * 各密钥看到的子集可能不一样，联网后由 refreshModels 用真实目录替换掉这份。
  */
 export const SEED_MODELS: ProviderModelConfig[] = modelsFromCatalog([
   { id: "Qwen-3.8-Flash", upstream_key: "qfmodel" },
-  { id: "GLM-5.3-Flash", upstream_key: "glm-5.3-flash" },
-  { id: "DeepSeek-Flash", upstream_key: "dfmodel" },
-  { id: "MiniMax-M3.1-Flash", upstream_key: "minimax-m3.1-flash" },
-  { id: "DeepSeek-V4.1-Flash", upstream_key: "deepseek-v4.1-flash" },
+  { id: "GLM-5.3-Flash", upstream_key: "gfmodel" },
+  { id: "DeepSeek-V4.1-Flash", upstream_key: "dfmodel" },
+  { id: "MiniMax-M3.1-Flash", upstream_key: "mmodel" },
+  { id: "Xiaomi MiMo-V2.6-Pro", upstream_key: "mimo-v2.6-pro" },
   { id: "Space-Bunny", upstream_key: "space-bunny" },
-  { id: "Step-5-Preview", upstream_key: "step-5-preview" },
 ]);
