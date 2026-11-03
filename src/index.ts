@@ -21,8 +21,15 @@ import { SEED_MODELS, modelsFromCatalog, type GatewayModel } from "./models.ts";
 const PROVIDER_ID = "sicau-pmt";
 const BASE_URL = "https://api.hhy.homes/v1";
 
-/** 目录缓存时间。同一个会话里 pi 会多次触发刷新，没必要每次都打网关。 */
-const CATALOG_TTL_MS = 5 * 60 * 1000;
+/**
+ * 目录缓存时间。
+ *
+ * 网关的 `/v1/models` 里有一类条目会随时上下线：`-free` 变体只在「此刻有福利
+ * 账号在跑这个模型」时出现，账号掉线或上游换了模型就不见。缓存太久会让用户
+ * 在模型选择器里看到一个已经调不通的名字，所以压到一分钟——pi 每次打开模型
+ * 选择器都会刷新，一秒不到的请求换一个不会白试的列表。
+ */
+const CATALOG_TTL_MS = 60 * 1000;
 /** 网关的 /v1/models 只是个静态列表，不需要等太久。 */
 const CATALOG_TIMEOUT_MS = 8 * 1000;
 
@@ -78,6 +85,8 @@ export default function sicauPmt(pi: ExtensionAPI) {
       // 网关暂时不通时保留上一次的目录：退回内置表会让当前密钥独有的模型凭空消失
       if (!models) return current ?? SEED_MODELS;
 
+      // 「这次比上次少」是正常结果，不是故障：网关会自动摘掉没人提供的 `-free`
+      // 变体。只有请求本身失败（返回 null）才退回缓存。
       cache.set(key, { models, at: Date.now() });
       return models;
     },

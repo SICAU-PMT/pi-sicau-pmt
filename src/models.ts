@@ -416,4 +416,6 @@ export const SEED_MODELS: ProviderModelConfig[] = modelsFromCatalog([
   { id: "MiniMax-M3.1-Flash", upstream_key: "mmodel" },
   { id: "Xiaomi MiMo-V2.6-Pro", upstream_key: "mimo-v2.6-pro" },
   { id: "Space-Bunny", upstream_key: "space-bunny" },
+  // 这里不写任何 -free 变体：它们取决于此刻有没有福利账号在跑，
+  // 写进内置表只会在离线时给出一个大概调不通的名字。
 ]);
