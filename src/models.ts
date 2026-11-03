@@ -1,9 +1,9 @@
 /**
  * 模型能力表 + 目录合并规则。
  *
- * 中转站的 /v1/models 只给出 id、upstream_key 和 owned_by，没有上下文窗口、输出
- * 上限、思考档位这些能力数据，所以能力写在这张表里。有哪几个模型、每个叫什么，
- * 一律以网关返回的目录为准。
+ * 中转站的 /v1/models 给出 id、显示名，以及 context / max_output 两个长度上限，但
+ * 没有思考档位。所以档位写在这张表里，长度上限优先用网关给的值、网关没给才退回表里
+ * 的数值。有哪几个模型、每个叫什么，一律以网关返回的目录为准。
  *
  * 表要覆盖「网关可能发布的全部模型」，不能只写当前密钥看到的那几个：成员能用哪些
  * 模型由白名单决定，不同账号/密钥拿到的目录并不相同，同一个显示名背后还可能是
@@ -303,6 +303,11 @@ const COMPAT = { supportsDeveloperRole: false } as const;
 /** /v1/models 里我们用到的那几个字段。 */
 export interface GatewayModel {
   id: string;
+  name?: string;
+  /** 上下文窗口，网关按上游目录合并后给出。 */
+  context?: number;
+  /** 输出上限，同上。 */
+  max_output?: number;
   upstream_key?: string;
   owned_by?: string;
 }
@@ -322,6 +327,24 @@ const CAPABILITIES_BY_KEY = new Map(
 );
 
 /**
+ * 网关给「走免费渠道」的同一个模型另开一个 `-free` 的名字（见 oh-pmt-api 的
+ * FreeSuffix），能力与基础模型完全相同。归一化只差一个后缀，不这样退回就会落
+ * FALLBACK，同一个模型在界面上两套档位。
+ */
+const FREE_SUFFIX = "free";
+
+/** 按归一化名字查能力，查不到再按 `-free` 变体退回基础模型。 */
+function lookupByKey(value: string | undefined): Capability | undefined {
+  if (!value) return undefined;
+  const key = normalizeKey(value);
+  if (key === "") return undefined;
+  const direct = CAPABILITIES_BY_KEY.get(key);
+  if (direct) return direct;
+  if (!key.endsWith(FREE_SUFFIX)) return undefined;
+  return CAPABILITIES_BY_KEY.get(key.slice(0, -FREE_SUFFIX.length));
+}
+
+/**
  * 查出这条目录项对应的能力。
  *
  * 先按 id（显示名）查，命不中再退回 upstream_key：网关合并目录时显示名不变，但同一
@@ -329,18 +352,23 @@ const CAPABILITIES_BY_KEY = new Map(
  * 默认值，网关将来新增模型也不会从列表里消失。
  */
 function capabilityFor(entry: GatewayModel): Capability {
-  const byId = CAPABILITIES_BY_KEY.get(normalizeKey(entry.id));
-  if (byId) return byId;
-  if (entry.upstream_key) {
-    const byKey = CAPABILITIES_BY_KEY.get(normalizeKey(entry.upstream_key));
-    if (byKey) return byKey;
-  }
-  return FALLBACK;
+  return lookupByKey(entry.id) ?? lookupByKey(entry.upstream_key) ?? FALLBACK;
+}
+
+/**
+ * 取网关给的长度上限。非正整数当作没给：网关在目录里漏字段时会给 0，直接采用会让
+ * 模型变成「上下文 0」，整条路由不可用。
+ */
+function limit(value: number | undefined): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined;
 }
 
 /** 把网关返回的一条目录项补成 pi 的模型定义。 */
 export function toProviderModel(entry: GatewayModel): ProviderModelConfig {
   const cap = capabilityFor(entry);
+  // 网关是权威来源，能力表是兜底：中转上新模型后不用改包就能拿到正确的长度上限。
+  const contextWindow = limit(entry.context) ?? cap.contextWindow;
+  const maxTokens = limit(entry.max_output) ?? cap.maxTokens;
   return {
     // 名字用网关的 id：pi 的模型选择器底部（"Model Name: …"）显示的就是 name，
     // 用能力表里的别名会跟列表里选中的那行字对不上
@@ -350,8 +378,8 @@ export function toProviderModel(entry: GatewayModel): ProviderModelConfig {
     ...(cap.thinkingLevelMap ? { thinkingLevelMap: cap.thinkingLevelMap } : {}),
     input: cap.input,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: cap.contextWindow,
-    maxTokens: cap.maxTokens,
+    contextWindow,
+    maxTokens,
     compat: COMPAT,
   };
 }

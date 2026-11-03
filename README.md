@@ -1,11 +1,11 @@
-# pi-provider-sicau-pmt
+# pi-sicau-pmt
 
 [Pi](https://pi.dev) provider for a self-hosted `oh-pmt-api` gateway (OpenAI-compatible). Adds the gateway's models to Pi with correct context windows, output limits and thinking-effort tables, and asks for the API key through `/login` instead of hand-editing config files.
 
 ## Install
 
 ```bash
-pi install npm:pi-provider-sicau-pmt
+pi install npm:pi-sicau-pmt
 ```
 
 Then log in:
@@ -19,7 +19,7 @@ Pick **SICAU-PMT**, paste your gateway API key. It is stored in `~/.pi/agent/aut
 To try it without installing:
 
 ```bash
-pi -e npm:pi-provider-sicau-pmt
+pi -e npm:pi-sicau-pmt
 ```
 
 ## What it registers
@@ -44,17 +44,21 @@ The model list comes from the gateway's `/v1/models` at startup, using the API k
 | Step-5-Preview | 1M | 64000 | low / medium / high | yes |
 | Space-Bunny | 1M | 128000 | low / medium / high / xhigh / max | yes |
 
+The gateway also publishes a `<model>-free` variant of some models — the same model routed through a free channel. Lookup strips that trailing `-free` and falls back to the base model's entry, so both ids offer the same effort list instead of the free one dropping to the fallback.
+
 The table covers every model the gateway can publish, not just the ones the current key sees. When the same display name is served by both Qoder and WorkBuddy, the entry takes the lower of the two output limits (exceeding it is an upstream error) and the union of the two effort lists; the gateway normalizes the effort again for whichever provider actually runs the request.
 
 `compat.supportsDeveloperRole` is disabled on every model: Qoder validates message roles and rejects anything outside `system` / `assistant` / `user` / `tool`.
 
 Model names come straight from the gateway: an id listed as `DeepSeek-V4.1-Flash` is registered with exactly that name, so the picker and the `Model Name:` footer always agree with what the gateway publishes. No aliasing happens in this package.
 
-The gateway's `/v1/models` publishes no capability metadata, so capabilities live in `src/models.ts`. Lookup normalizes the name (case, spaces, dashes, dots, underscores and slashes are ignored) and tries the model id first, then `upstream_key`, so `Qwen-3.8-Flash`, `Qwen3.8-Flash` and `qfmodel` all land on the same entry. Context windows and output limits come from Qoder's official catalog and WorkBuddy's product config; effort tables come from the vendors' declared effort lists.
+The gateway's `/v1/models` publishes no effort metadata, so effort tables live in `src/models.ts`. Lookup normalizes the name (case, spaces, dashes, dots, underscores and slashes are ignored) and tries the model id first, then `upstream_key`, so `Qwen-3.8-Flash`, `Qwen3.8-Flash` and `qfmodel` all land on the same entry. The table's context windows and output limits come from Qoder's official catalog and WorkBuddy's product config, used only when the gateway does not publish its own; effort tables come from the vendors' declared effort lists.
 
 A model missing from the table still appears and still thinks: the fallback registers it as a reasoning model with low / medium / high and conservative length limits. Getting this wrong the other way — declaring a thinking model non-reasoning — silently disables the effort selector, which is the failure people actually notice.
 
 The catalog is cached per API key for five minutes. If the gateway is unreachable, the last good catalog is kept rather than falling back to the built-in six, so models only your key can see do not disappear on a transient network error.
+
+Context windows and output limits come from the gateway's `context` / `max_output` fields when it publishes them, and from `src/models.ts` otherwise. A new model the gateway starts serving therefore gets correct length limits without a new release; only its effort levels fall back to low / medium / high until the table learns about it.
 
 ## Point it at your own gateway
 

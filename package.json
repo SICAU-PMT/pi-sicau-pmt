@@ -1,6 +1,6 @@
 {
-  "name": "pi-provider-sicau-pmt",
-  "version": "0.3.0",
+  "name": "pi-sicau-pmt",
+  "version": "0.4.0",
   "description": "Pi provider for a self-hosted oh-pmt-api gateway (OpenAI-compatible): dynamic per-key model discovery, thinking-effort support for every published model, and a /login API-key prompt",
   "type": "module",
   "license": "MIT",
@@ -10,10 +10,10 @@
   "keywords": [
     "pi-package",
     "pi",
-    "provider",
-    "qoder",
-    "qoder2api",
-    "openai-compatible"
+    "sicau-pmt",
+    "oh-pmt-api",
+    "openai-compatible",
+    "provider"
   ],
   "files": [
     "src",
