@@ -32,8 +32,8 @@ interface Capability {
   input: ("text" | "image")[];
 }
 
-/** 上游把 none / off / disabled / disable / false / 0 / no 都当关闭，这里统一用 disabled。 */
-const OFF = "disabled";
+/** 上游 WorkBuddy 关闭思考的标准写法为 none（网关同样兼容 off / disabled）。 */
+const OFF = "none";
 
 /**
  * 由厂商声明的档位列表生成 thinkingLevelMap。
@@ -172,8 +172,8 @@ const HY3: Capability = {
   input: ["text", "image"],
 };
 
-/** Hy4 preview：960000 / 64000，产品配置只声明 high 一档。 */
-const HY4_PREVIEW: Capability = {
+/** Hy4（含旧名 Hy4 preview 及上游限免 hy4free）：960000 / 64000，产品配置只声明 high 一档。 */
+const HY4: Capability = {
   contextWindow: 960000,
   maxTokens: 64000,
   reasoning: true,
@@ -262,7 +262,9 @@ const CAPABILITIES: Record<string, Capability> = {
   "xiaomi-mimo-v2.6-pro": MIMO_V26_PRO,
 
   hy3: HY3,
-  "hy4-preview": HY4_PREVIEW,
+  hy4: HY4,
+  hy4free: HY4,
+  "hy4-preview": HY4,
   "step-5-preview": STEP_5_PREVIEW,
   "space-bunny": SPACE_BUNNY,
 
@@ -319,7 +321,7 @@ export interface GatewayModel {
  * hy4-preview 也一样——网关的显示名与上游 key 本来就是两套写法。
  */
 function normalizeKey(value: string): string {
-  return value.toLowerCase().replace(/[\s._/-]+/g, "");
+  return value.toLowerCase().replace(/[\s._/:-]+/g, "");
 }
 
 const CAPABILITIES_BY_KEY = new Map(
@@ -406,16 +408,21 @@ export function modelsFromCatalog(entries: GatewayModel[]): ProviderModelConfig[
 /**
  * 内置目录。启动瞬间、离线、或网关暂时不可用时先用它，保证模型始终可选。
  *
- * 这里只放当前网关确实会发布的模型：写进网关根本没有的模型，选中就是上游 403。
+ * 与 oh-pmt-api 的 workbuddy.Catalog 保持一致，只放当前线上确实会发布的模型：
+ * 写进已下架模型会在离线或首屏选中时直接 404/410。
  * 各密钥看到的子集可能不一样，联网后由 refreshModels 用真实目录替换掉这份。
  */
 export const SEED_MODELS: ProviderModelConfig[] = modelsFromCatalog([
-  { id: "Qwen-3.8-Flash", upstream_key: "qfmodel" },
-  { id: "GLM-5.3-Flash", upstream_key: "gfmodel" },
-  { id: "DeepSeek-V4.1-Flash", upstream_key: "dfmodel" },
-  { id: "MiniMax-M3.1-Flash", upstream_key: "mmodel" },
+  { id: "DeepSeek-V4.1-Flash", upstream_key: "deepseek-v4.1-flash" },
+  { id: "DeepSeek-V4-Pro", upstream_key: "deepseek-v4-pro" },
+  { id: "GLM-5.3-Flash", upstream_key: "glm-5.3-flash" },
+  { id: "GLM-5.3", upstream_key: "glm-5.3" },
+  { id: "Kimi-K3.1-Pro", upstream_key: "kimi-k3.1-pro" },
+  { id: "Kimi-K2.8-Preview", upstream_key: "kimi-k2.8-preview" },
+  { id: "MiniMax-M3.1-Flash", upstream_key: "minimax-m3.1-flash" },
   { id: "Xiaomi MiMo-V2.6-Pro", upstream_key: "mimo-v2.6-pro" },
-  { id: "Space-Bunny", upstream_key: "space-bunny" },
+  { id: "Hy4", upstream_key: "hy4" },
+  { id: "Step-5-Preview", upstream_key: "step-5-preview" },
   // 这里不写任何 -free 变体：它们取决于此刻有没有福利账号在跑，
   // 写进内置表只会在离线时给出一个大概调不通的名字。
 ]);

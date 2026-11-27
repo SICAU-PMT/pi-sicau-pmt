@@ -1,9 +1,20 @@
 {
   "name": "pi-sicau-pmt",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Pi provider for a self-hosted oh-pmt-api gateway (OpenAI-compatible): dynamic per-key model discovery, thinking-effort support for every published model, and a /login API-key prompt",
   "type": "module",
+  "scripts": {
+    "test": "node --test test/"
+  },
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/SICAU-PMT/pi-sicau-pmt.git"
+  },
+  "homepage": "https://github.com/SICAU-PMT/pi-sicau-pmt#readme",
+  "bugs": {
+    "url": "https://github.com/SICAU-PMT/pi-sicau-pmt/issues"
+  },
   "publishConfig": {
     "access": "public"
   },
